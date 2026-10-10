@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDb, Store } from '@masterchief/core';
 import { afterEach, beforeEach, expect, test } from 'vitest';
-import { COMMANDS } from './cli.js';
+import { COMMANDS, runCli, type CliIO } from './cli.js';
 import { commanderInstructions } from './commander-instructions.js';
 import { BACKGROUND_REFUSAL, fakeHarness, refusingHarness } from './fake-harness.js';
 import type { Harness, HarnessPrepareOptions } from './harness.js';
@@ -190,4 +190,107 @@ test('the instructions mention only commands that exist', () => {
   expect(mentioned.size).toBeGreaterThan(8);
   for (const cmd of mentioned) expect(COMMANDS, `mc ${cmd}`).toContain(cmd);
   expect(text).toContain('/h/config/dispatch.md');
+});
+
+const cli = async (argv: string[], io: Partial<CliIO> = {}, service = mc) => {
+  const out: string[] = [];
+  const err: string[] = [];
+  const code = await runCli(argv, service, { out: (t) => out.push(t), err: (t) => err.push(t), ...io });
+  return { code, out: out.join('\n'), err: err.join('\n') };
+};
+
+test('up starts the watcher and the Commander, and repeating it changes nothing', async () => {
+  const first = await mc.up({ harness: 'fake' });
+  expect(first).toMatchObject({ home, watcher: { running: true, started: true }, commander: { agentId: 'commander', already: false } });
+  const again = await mc.up({ harness: 'fake' });
+  expect(again).toMatchObject({ watcher: { running: true, started: false, pid: first.watcher.pid }, commander: { already: true, endpoint: first.commander.endpoint } });
+  expect(await windows()).toHaveLength(1);
+  expect(store.listAgents().filter((a) => a.role === 'commander')).toHaveLength(1);
+});
+
+test('up creates a missing home, and rewrites the shim to the node that is running', async () => {
+  const fresh = join(home, 'nested', 'home');
+  const otherTmux = new TmuxBackend({ socket: `mc-cmdtest-up-${process.pid}-${Date.now()}` });
+  const other = mcWith(fakeHarness, { home: fresh, store: new Store(openDb()), tmux: otherTmux });
+  try {
+    await other.up({ harness: 'fake' });
+    expect(readFileSync(join(fresh, 'bin', 'mc'), 'utf8')).toContain(`'${process.execPath}'`);
+    await writeFile(join(fresh, 'bin', 'mc'), "#!/bin/sh\nexec '/gone/node' '/gone/cli.js' \"$@\"\n");
+    await other.up({ harness: 'fake' });
+    expect(readFileSync(join(fresh, 'bin', 'mc'), 'utf8')).toContain(`'${process.execPath}'`);
+  } finally {
+    await other.stopWatcher().catch(() => undefined);
+    await otherTmux.killServer();
+  }
+});
+
+test('mc up opens the TUI in a terminal and prints status JSON otherwise', async () => {
+  const opened: string[][] = [];
+  const tui = async (args: string[]) => void opened.push(args);
+
+  const piped = await cli(['up', '--harness', 'fake'], { isTTY: false, tui });
+  expect(JSON.parse(piped.out)).toMatchObject({ home, watcher: { running: true }, commander: { already: false } });
+  expect(opened).toEqual([]);
+
+  // Everything is running now, so a terminal goes straight to the TUI.
+  const tty = await cli(['up', '--harness', 'fake'], { isTTY: true, tui });
+  expect(tty).toEqual({ code: 0, out: '', err: '' });
+  expect(opened).toEqual([[]]);
+
+  const noTui = await cli(['up', '--harness', 'fake', '--no-tui'], { isTTY: true, tui });
+  expect(JSON.parse(noTui.out)).toMatchObject({ commander: { already: true } });
+  expect(opened).toHaveLength(1);
+
+  expect((await cli(['tui', '--once'], { tui })).code).toBe(0);
+  expect(opened.at(-1)).toEqual(['--once']);
+  expect((await cli(['tui'])).err).toContain('the TUI is not available here');
+});
+
+test('mc up says when the Commander had to start fresh, and fails loudly when it cannot start', async () => {
+  const first = await mc.commanderStart({ harness: 'fake' });
+  await tmux.destroy(first.endpoint);
+  const opened: string[][] = [];
+  const r = await cli(['up'], { isTTY: true, tui: async (a) => void opened.push(a) }, mcWith(refusingHarness(BACKGROUND_REFUSAL, 'resume')));
+  expect(r.code).toBe(0);
+  expect(r.err).toContain('started a fresh one');
+  expect(r.err).toContain('running in the background');
+  expect(opened).toEqual([[]]);
+
+  await mc.commanderStop();
+  const dead = await cli(['up', '--fresh'], { isTTY: true, tui: async (a) => void opened.push(a) }, mcWith(refusingHarness('boom: cannot start')));
+  expect(dead.code).toBe(1);
+  expect(dead.err).toContain('boom: cannot start');
+  expect(opened).toHaveLength(1);
+});
+
+test('doctor reports a healthy install, then each thing that breaks with how to fix it', async () => {
+  await mc.up({ harness: 'fake' });
+  const healthy = await mc.doctor();
+  expect(healthy.ok).toBe(true);
+  expect(healthy.checks.map((c) => c.name)).toEqual(['home', 'shim', 'tmux', 'watcher', 'commander']);
+  expect(healthy.checks.every((c) => !('fix' in c))).toBe(true);
+
+  await writeFile(join(home, 'bin', 'mc'), "#!/bin/sh\nexec '/gone/node' --disable-warning=ExperimentalWarning '" + stub + "' \"$@\"\n");
+  await mc.stopWatcher();
+  await tmux.destroy((await mc.commanderStatus()).agent!.endpoint!);
+  const broken = await mc.doctor();
+  const failed = Object.fromEntries(broken.checks.filter((c) => !c.ok).map((c) => [c.name, c]));
+  expect(broken.ok).toBe(false);
+  expect(Object.keys(failed)).toEqual(['shim', 'watcher', 'commander']);
+  expect(failed.shim).toMatchObject({ detail: expect.stringContaining('/gone/node'), fix: expect.stringContaining('mc up') });
+  expect(failed.watcher!.fix).toContain('mc watch --background');
+  expect(failed.commander!.fix).toContain('mc commander start');
+
+  const noTmux = await mcWith(fakeHarness, { tmuxCommand: '/nonexistent/tmux' }).doctor();
+  expect(noTmux.checks.find((c) => c.name === 'tmux')).toMatchObject({ ok: false, fix: expect.stringContaining('install tmux') });
+
+  const r = await cli(['doctor']);
+  expect(r.code).toBe(1);
+  expect(JSON.parse(r.out).ok).toBe(false);
+});
+
+test('doctor on an empty home flags only what is not started yet', async () => {
+  const r = await mc.doctor();
+  expect(r.checks.filter((c) => !c.ok).map((c) => c.name)).toEqual(['watcher', 'commander']);
+  expect(r.checks.find((c) => c.name === 'shim')).toMatchObject({ ok: true, detail: expect.stringContaining('not written yet') });
 });

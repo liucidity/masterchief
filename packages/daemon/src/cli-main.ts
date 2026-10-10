@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openDb, Store } from '@masterchief/core';
+import { runTui } from '@masterchief/tui';
 import { runCli } from './cli.js';
 import './harnesses.js';
 import { Mc } from './mc.js';
@@ -27,8 +28,11 @@ function build(home: string, session = process.env.MC_TMUX_SESSION): Mc {
   });
 }
 
-const mc = build(process.env.MC_HOME ?? join(homedir(), '.masterchief'));
+const home = process.env.MC_HOME ?? join(homedir(), '.masterchief');
+const mc = build(home);
 process.exitCode = await runCli(process.argv.slice(2), mc, {
   out: (t) => process.stdout.write(`${t}\n`),
   err: (t) => process.stderr.write(`${t}\n`),
+  isTTY: !!process.stdout.isTTY,
+  tui: (args) => runTui(args, home),
 });

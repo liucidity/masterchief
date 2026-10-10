@@ -8,10 +8,18 @@ export interface CliIO {
   err(text: string): void;
   /** Ends long-running commands such as watch. Defaults to SIGINT and SIGTERM. */
   signal?: AbortSignal;
+  /** Whether stdout is a terminal. When it is not, `mc up` prints status instead of opening the TUI. */
+  isTTY?: boolean;
+  /** Shows the TUI until the person quits. Receives the arguments after `mc tui`. */
+  tui?(args: string[]): Promise<void>;
 }
 
 const HELP = `mc - control the MasterChief crew
 
+  mc up [--harness <h>] [--model <m>] [--effort <e>] [--fresh] [--no-tui]
+        start the watcher and the Commander if needed, then open the TUI (status JSON when not a terminal)
+  mc tui [--once] [--width N] [--height N] [--no-color]   live view of the fleet (q quits; also mc-tui)
+  mc doctor   check node, tmux, the watcher and the Commander, and say how to fix what is wrong
   mc project add <path> [--mode direct-pr|no-mistakes|local-only]
   mc project list
   mc mission new --project <id|path> --type build|investigate --goal <text>
@@ -28,6 +36,8 @@ const HELP = `mc - control the MasterChief crew
   mc watch [--interval <ms>] [--once] [--unknown-after <s>] [--stale-after <s>]
   mc watch --status | --background | --stop
   mc commander start [--harness <h>] [--model <m>] [--effort <e>] [--fresh]
+           resumes the last conversation; if claude refuses because it is still running in the
+           background, starts fresh and prints fellBackFrom and reason; any other early exit is an error
   mc commander stop | mc commander status
   mc afk start [--note <text>] | stop | status | brief [--last]
   mc attach
@@ -38,7 +48,7 @@ const HELP = `mc - control the MasterChief crew
   mc prune [--apply] [--force]
   mc harnesses
 
-Every command prints JSON. Errors go to stderr with exit code 1.`;
+Every command except tui prints JSON. Errors go to stderr with exit code 1.`;
 
 const need = (v: string | undefined, flag: string): string => {
   if (!v) throw new McError(`missing --${flag}`);
@@ -49,8 +59,13 @@ const oneOf = <T extends string>(v: string | undefined, flag: string, allowed: r
   return v as T;
 };
 
+async function openTui(io: CliIO, args: string[]): Promise<void> {
+  if (!io.tui) throw new McError('the TUI is not available here');
+  await io.tui(args);
+}
+
 /** Every top-level command, for checks that documentation mentions only real ones. */
-export const COMMANDS = ['project', 'mission', 'spawn', 'status', 'send', 'land', 'teardown', 'events', 'review', 'finding', 'dispatch', 'prune', 'watch', 'commander', 'cortana', 'afk', 'attach', 'harnesses', 'help'];
+export const COMMANDS = ['up', 'tui', 'doctor', 'project', 'mission', 'spawn', 'status', 'send', 'land', 'teardown', 'events', 'review', 'finding', 'dispatch', 'prune', 'watch', 'commander', 'cortana', 'afk', 'attach', 'harnesses', 'help'];
 
 /** Runs one mc command line. Returns the process exit code. */
 export async function runCli(argv: string[], mc: Mc, io: CliIO): Promise<number> {
@@ -63,6 +78,27 @@ export async function runCli(argv: string[], mc: Mc, io: CliIO): Promise<number>
       case '--help':
         io.out(HELP);
         return 0;
+
+      case 'up': {
+        const { values } = parseArgs({ args: rest, options: { harness: { type: 'string' }, model: { type: 'string' }, effort: { type: 'string' }, fresh: { type: 'boolean' }, 'no-tui': { type: 'boolean' } } });
+        const status = await mc.up({ harness: values.harness, model: values.model, effort: values.effort, fresh: values.fresh });
+        if (!io.isTTY || values['no-tui']) return (print(status), 0);
+        const c = status.commander;
+        // The TUI takes over the screen, so say anything unusual first; it stays in the scrollback.
+        if ('fellBackFrom' in c) io.err(`note: could not resume the last Commander conversation (${c.fellBackFrom}); started a fresh one.\n${c.reason}`);
+        await openTui(io, []);
+        return 0;
+      }
+
+      case 'tui':
+        await openTui(io, rest);
+        return 0;
+
+      case 'doctor': {
+        const report = await mc.doctor();
+        print(report);
+        return report.ok ? 0 : 1;
+      }
 
       case 'project': {
         const [sub, ...a] = rest;

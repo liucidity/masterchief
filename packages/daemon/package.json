@@ -5,7 +5,8 @@
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "dependencies": {
-    "@masterchief/core": "*"
+    "@masterchief/core": "*",
+    "@masterchief/tui": "*"
   },
   "bin": {
     "mc": "dist/cli-main.js"

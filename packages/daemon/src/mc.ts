@@ -1,7 +1,8 @@
 import { execFile, spawn as spawnProcess } from 'node:child_process';
 import { promisify } from 'node:util';
 import { randomBytes } from 'node:crypto';
-import { chmod, open as openFile } from 'node:fs/promises';
+import { chmod, open as openFile, stat } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import { appendFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import type { Agent, DeliveryMode, Mission, MissionType, Project, Store, Task, TaskKind, Workspace } from '@masterchief/core';
@@ -47,6 +48,8 @@ export interface McDeps {
   ghCommand?: string;
   /** Extra environment for every agent, such as the tmux socket name. */
   extraEnv?: Record<string, string>;
+  /** tmux executable, checked by `mc doctor`. Defaults to tmux. */
+  tmuxCommand?: string;
   /** How long a new Commander window must stay alive before its start counts as successful. Defaults to 5000. */
   startupConfirmMs?: number;
 }
@@ -76,6 +79,14 @@ export interface SendOptions {
   interrupt?: boolean;
   /** Paste text without pressing Enter. */
   noEnter?: boolean;
+}
+
+export interface DoctorCheck {
+  name: string;
+  ok: boolean;
+  detail: string;
+  /** What to do about it, present only when the check failed. */
+  fix?: string;
 }
 
 const run = promisify(execFile);
@@ -292,6 +303,53 @@ export class Mc {
       if (Date.now() >= end) return undefined;
       await sleep(50);
     }
+  }
+
+  /**
+   * Bring everything up and report what is running: the home, the watcher, then the Commander. Safe to
+   * repeat. The shim is rewritten each time so it follows the node that is running now.
+   */
+  async up(o: { harness?: string; model?: string | null; effort?: string | null; fresh?: boolean } = {}) {
+    await mkdir(this.d.home, { recursive: true });
+    await this.writeShim();
+    const watcher = await this.ensureWatcherBackground();
+    const commander = await this.commanderStart(o);
+    return { home: this.d.home, watcher, commander };
+  }
+
+  /** Check what a working install needs, and say what to do about each thing that is wrong. */
+  async doctor(): Promise<{ ok: boolean; checks: DoctorCheck[] }> {
+    const checks: DoctorCheck[] = [];
+    const check = (name: string, ok: boolean, detail: string, fix?: string) => checks.push({ name, ok, detail, ...(ok || !fix ? {} : { fix }) });
+    const exists = async (p: string) => (await stat(p).catch(() => undefined)) !== undefined;
+
+    check('home', await exists(this.d.home), this.d.home, `mkdir -p ${this.d.home}, or run: mc up`);
+
+    const shim = join(this.d.home, 'bin', 'mc');
+    const text = await readFile(shim, 'utf8').catch(() => undefined);
+    if (text === undefined) {
+      check('shim', true, `${shim} is not written yet; mc up writes it`);
+    } else {
+      const [node, script] = [...text.matchAll(/'([^']*)'/g)].map((m) => m[1]!).filter((p) => p.startsWith('/'));
+      const missing = [node, script].filter((p): p is string => !!p).filter((p) => !existsSync(p));
+      check('shim', !!node && !!script && !missing.length, missing.length ? `${shim} points at ${missing.join(' and ')}, which no longer exists` : `${shim} runs ${node}`, 'run: mc up (it rewrites the shim to the node and mc that are running)');
+    }
+
+    try {
+      const { stdout } = await run(this.d.tmuxCommand ?? 'tmux', ['-V']);
+      check('tmux', true, stdout.trim());
+    } catch {
+      check('tmux', false, `${this.d.tmuxCommand ?? 'tmux'} is not installed or not on PATH`, 'install tmux (for example apt install tmux, or brew install tmux)');
+    }
+
+    const w = await this.watchStatus();
+    check('watcher', w.running, w.running ? `running, pid ${w.pid}` : 'not running, so nobody is woken when a pilot finishes or dies', 'run: mc watch --background (or mc up)');
+
+    const c = await this.commanderStatus();
+    const state = c.verdict?.state;
+    check('commander', !!c.agent && state !== 'dead', c.agent ? `${state}` : 'not started', c.agent ? 'run: mc commander start (it resumes the last conversation)' : 'run: mc up');
+
+    return { ok: checks.every((x) => x.ok), checks };
   }
 
   async commanderStop() {

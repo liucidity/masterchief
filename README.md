@@ -21,19 +21,30 @@ npm run build
 npm test
 ```
 
-`mc` is `packages/daemon/dist/cli-main.js` and `mc-tui` is `packages/tui/dist/main.js`.
+`mc` is `packages/daemon/dist/cli-main.js`, and the TUI is built in as `mc tui`.
+`mc-tui` (`packages/tui/dist/main.js`) remains as an alias for it.
 Alias them, for example `alias mc='node ~/path/to/masterchief/packages/daemon/dist/cli-main.js'`.
 
 ## Quick start
 
 ```sh
-export MC_HOME=~/.masterchief        # database, per-agent state, reports, config
-mc project add ~/code/my-app --mode direct-pr   # or no-mistakes, or local-only
-mc dispatch --init                   # optional: a place for plain-language dispatch rules
-mc commander start                   # launches the Commander and the watcher
-mc attach                            # talk to the Commander in its terminal
-mc-tui                               # live read-only view of the fleet (q quits)
+mc up
 ```
+
+`mc up` is safe to repeat.
+It creates `MC_HOME` (default `~/.masterchief`, holding the database, per-agent state, reports and config) if needed.
+It starts the watcher in the background and the Commander in its own terminal window, then opens the TUI.
+If both are already running it just opens the TUI.
+Press `q` to leave the TUI; the Commander and watcher keep running.
+When stdout is not a terminal, or with `--no-tui`, it prints a JSON status and does not open the TUI.
+
+The Commander resumes its last conversation.
+If Claude refuses because that conversation is still running in the background, `mc up` starts a fresh one and says so.
+Any other early exit is an error that shows the end of the Commander's screen, never a silent success.
+
+`mc attach` takes you into the Commander's terminal, and `mc doctor` checks node, tmux, the watcher and the Commander, and says how to fix what is wrong.
+Register a repository with `mc project add ~/code/my-app --mode direct-pr` (or `no-mistakes`, or `local-only`), or ask the Commander to.
+`mc dispatch --init` is an optional place for plain-language dispatch rules.
 
 Then tell the Commander what you want.
 It plans, spawns pilots, reviews their diffs, and lands the work according to the project mode.
@@ -62,7 +73,9 @@ Run `mc help` for the full list.
 | `mc prune` | Find worktrees left behind by a crash. `--apply` removes the ones with no unlanded work. |
 | `mc watch` | The watcher: wakes the Commander only when something needs it. |
 | `mc dispatch` | The captain's dispatch rules and the available harnesses. |
-| `mc commander`, `mc attach` | Start, stop and attach to the Commander. |
+| `mc up`, `mc tui` | Start everything and open the TUI, or open the live read-only fleet view alone (`q` quits). |
+| `mc doctor` | Check node, tmux, the watcher and the Commander, with a fix hint for each problem. |
+| `mc commander`, `mc attach` | Start, stop and attach to the Commander. A refused `--continue` falls back to a fresh start. |
 | `mc cortana ...` | Seed, start, route work to, sync and tear down a second mate. |
 | `mc afk ...` | Optional away mode. |
 
