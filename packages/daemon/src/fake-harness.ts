@@ -40,3 +40,23 @@ export const fakeHarness: Harness = {
     };
   },
 };
+
+/** What Claude prints before exiting with status 1 when --continue meets a conversation still running in the background. */
+export const BACKGROUND_REFUSAL =
+  'Your most recent conversation is running in the background (session 1f2e3d4c). Use claude agents to find and attach to it, or claude --resume to pick another session.';
+
+/**
+ * A stand-in for a CLI that refuses to start: it prints the message and exits 1. With `when: 'resume'`
+ * it refuses only a resumed launch and behaves like the fake harness otherwise.
+ */
+export function refusingHarness(message: string, when: 'always' | 'resume' = 'always'): Harness {
+  return {
+    ...fakeHarness,
+    id: 'refusing',
+    async prepare(opts) {
+      if (when === 'resume' && !opts.resume) return fakeHarness.prepare(opts);
+      const launch = await fakeHarness.prepare(opts);
+      return { ...launch, command: ['sh', '-c', 'printf "%s\\n" "$MC_MESSAGE"; exit 1'], env: { ...launch.env, MC_MESSAGE: message } };
+    },
+  };
+}

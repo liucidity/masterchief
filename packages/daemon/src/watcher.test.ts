@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDb, Store } from '@masterchief/core';
 import { afterEach, beforeEach, expect, test } from 'vitest';
-import { fakeHarness } from './fake-harness.js';
+import { BACKGROUND_REFUSAL, fakeHarness, refusingHarness } from './fake-harness.js';
 import type { Harness } from './harness.js';
 import { Mc } from './mc.js';
 import { TmuxBackend } from './tmux.js';
@@ -58,6 +58,7 @@ beforeEach(async () => {
     harnessFor: (id) => {
       if (id === 'fake') return fakeHarness;
       if (id === 'silent') return silent;
+      if (id === 'refusing') return refusingHarness(BACKGROUND_REFUSAL);
       throw new Error(`unknown harness: ${id}`);
     },
   });
@@ -110,6 +111,14 @@ test('a dead agent is reported once with the end of its screen', async () => {
   expect(kinds(events)).toEqual(['dead']);
   expect(events[0]!.payload).toMatchObject({ role: 'pilot', reason: 'endpoint-exited' });
   expect(await tick(w)).toEqual([]);
+});
+
+test('a dead event names the cause when the screen shows a known refusal', async () => {
+  const r = await start('refusing');
+  await waitFor(async () => (await mc.status(r.agentId)).verdict.state === 'dead');
+  const [event] = await tick(watcher());
+  expect(event!.payload).toMatchObject({ reason: 'endpoint-exited', cause: 'background-session-conflict', message: expect.stringContaining('running in the background (session 1f2e3d4c)') });
+  expect(String((event!.payload as { tail: string }).tail)).toContain('pick another session.');
 });
 
 test('an agent silent past the threshold is reported blocked once, with its screen, and recovers', async () => {

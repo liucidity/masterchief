@@ -73,8 +73,8 @@ export class TmuxBackend implements SessionBackend {
     await this.tmux('send-keys', '-t', endpoint, ...keys);
   }
 
-  async capture(endpoint: string, lines = 200): Promise<string> {
-    const out = await this.tmux('capture-pane', '-p', '-t', endpoint, '-S', `-${lines}`);
+  async capture(endpoint: string, lines = 200, join = false): Promise<string> {
+    const out = await this.tmux('capture-pane', '-p', ...(join ? ['-J'] : []), '-t', endpoint, '-S', `-${lines}`);
     return out.replace(/\s+$/, '');
   }
 

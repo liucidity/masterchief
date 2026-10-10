@@ -1,4 +1,5 @@
 import type { Agent, Store, StoredEvent } from '@masterchief/core';
+import { parseExitReason, screenTail } from './exit-reason.js';
 import { McError } from './mc-error.js';
 import type { Mc } from './mc.js';
 import type { SessionBackend } from './session-backend.js';
@@ -23,8 +24,6 @@ interface Memory {
   lastStaleAt?: number;
   staleCount?: number;
 }
-
-const TAIL_LINES = 15;
 
 /**
  * Polls the fleet without calling a model, records state changes as events, and
@@ -59,8 +58,8 @@ export class Watcher {
 
   private async tail(agent: Agent): Promise<string> {
     if (!agent.endpoint) return '';
-    const screen = await this.tmux.capture(agent.endpoint, 60).catch(() => '');
-    return screen.split('\n').slice(-TAIL_LINES).join('\n');
+    const screen = await this.tmux.capture(agent.endpoint, 60, true).catch(() => '');
+    return screenTail(screen);
   }
 
   /** One poll of every live agent. Returns the events it recorded. */
@@ -81,7 +80,11 @@ export class Watcher {
       if (verdict.state !== agent.state) {
         this.store.updateAgent(agent.id, { state: verdict.state });
         if (verdict.state === 'idle' && agent.role !== 'commander') emit(agent, 'finished', { event: verdict.event });
-        if (verdict.state === 'dead') emit(agent, 'dead', { reason: verdict.source, tail: await this.tail(agent) });
+        if (verdict.state === 'dead') {
+          const tail = await this.tail(agent);
+          const cause = parseExitReason(tail);
+          emit(agent, 'dead', { reason: verdict.source, ...(cause ? { cause: cause.code, message: cause.message } : {}), tail });
+        }
         // A prompt or question is a definite signal that a person is needed, so there is nothing to wait out.
         if (verdict.state === 'waiting') emit(agent, 'blocked', { reason: 'awaiting-input', tail: await this.tail(agent) });
       }

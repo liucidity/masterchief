@@ -5,7 +5,8 @@ import { chmod, open as openFile } from 'node:fs/promises';
 import { appendFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import type { Agent, DeliveryMode, Mission, MissionType, Project, Store, Task, TaskKind, Workspace } from '@masterchief/core';
-import { classifyAgent, type BusyVerdict } from './busy.js';
+import { classifyAgent, lastHookEvent, type BusyVerdict } from './busy.js';
+import { parseExitReason, screenTail, type ExitReason } from './exit-reason.js';
 import { McError } from './mc-error.js';
 import { commanderInstructions } from './commander-instructions.js';
 import { loadRoleConfig, readRules, resolveRoleSetting, rolesFile, rulesFile, STARTER_RULES, type ConfigKey } from './dispatch.js';
@@ -46,6 +47,8 @@ export interface McDeps {
   ghCommand?: string;
   /** Extra environment for every agent, such as the tmux socket name. */
   extraEnv?: Record<string, string>;
+  /** How long a new Commander window must stay alive before its start counts as successful. Defaults to 5000. */
+  startupConfirmMs?: number;
 }
 
 export interface SpawnOptions {
@@ -210,43 +213,85 @@ export class Mc {
     await mkdir(this.commanderDir, { recursive: true });
     const binDir = await this.writeCommanderFiles(o.instructions);
 
-    const resume = !!existing && !o.fresh;
-    const launch = await harness.prepare({
-      agentId: 'commander',
-      role: 'commander',
-      cwd: this.commanderDir,
-      stateDir: this.stateDir,
-      model,
-      effort,
-      permissionMode: 'default',
-      allowTools: ['Bash(mc *)', 'Bash(git diff *)', 'Bash(git log *)', 'Bash(git status*)', 'Bash(git -C * diff *)', 'Bash(git -C * log *)', 'Bash(git -C * status*)', 'Read', 'Glob', 'Grep'],
-      denyTools: ['Edit', 'Write', 'NotebookEdit'],
-      resume,
-      initialPrompt:
-        o.instructions?.role === 'cortana'
-          ? 'Session start. Follow the Session start section of your instructions. Do not begin new work until the Commander routes some to you.'
-          : 'Session start. Follow the Session start section of your instructions.',
-      trust: o.trust,
-    });
-    const endpoint = await this.d.tmux.create({
-      name: 'commander',
-      cwd: this.commanderDir,
-      command: launch.command,
-      env: {
-        ...launch.env,
-        ...this.d.extraEnv,
-        MC_HOME: this.d.home,
-        ...(binDir ? { PATH: `${binDir}:${process.env.PATH ?? ''}` } : {}),
-      },
-    });
+    const launchOnce = async (resume: boolean) => {
+      const launch = await harness.prepare({
+        agentId: 'commander',
+        role: 'commander',
+        cwd: this.commanderDir,
+        stateDir: this.stateDir,
+        model,
+        effort,
+        permissionMode: 'default',
+        allowTools: ['Bash(mc *)', 'Bash(git diff *)', 'Bash(git log *)', 'Bash(git status*)', 'Bash(git -C * diff *)', 'Bash(git -C * log *)', 'Bash(git -C * status*)', 'Read', 'Glob', 'Grep'],
+        denyTools: ['Edit', 'Write', 'NotebookEdit'],
+        resume,
+        initialPrompt:
+          o.instructions?.role === 'cortana'
+            ? 'Session start. Follow the Session start section of your instructions. Do not begin new work until the Commander routes some to you.'
+            : 'Session start. Follow the Session start section of your instructions.',
+        trust: o.trust,
+      });
+      const endpoint = await this.d.tmux.create({
+        name: 'commander',
+        cwd: this.commanderDir,
+        command: launch.command,
+        env: {
+          ...launch.env,
+          ...this.d.extraEnv,
+          MC_HOME: this.d.home,
+          ...(binDir ? { PATH: `${binDir}:${process.env.PATH ?? ''}` } : {}),
+        },
+      });
+      return { launch, endpoint, died: await this.confirmStarted(endpoint, launch) };
+    };
+
+    let resume = !!existing && !o.fresh;
+    let fellBack: ExitReason | undefined;
+    let { launch, endpoint, died } = await launchOnce(resume);
+    if (died) {
+      await this.d.tmux.destroy(endpoint);
+      const cause = parseExitReason(died.tail);
+      // Only a refused --continue is worth a second try: the same launch without it cannot be refused that way.
+      if (resume && cause) {
+        fellBack = cause;
+        resume = false;
+        ({ launch, endpoint, died } = await launchOnce(false));
+        if (died) await this.d.tmux.destroy(endpoint);
+      }
+    }
+    if (died) {
+      const reason = parseExitReason(died.tail);
+      this.store.addEvent({ missionId: null, agentId: 'commander', kind: 'commander-start-failed', payload: { resumed: resume, ...(reason ? { cause: reason.code, message: reason.message } : {}), tail: died.tail } });
+      throw new McError(`the commander exited right after launch${died.tail ? `:\n${died.tail}` : ' and left no output'}`);
+    }
     if (existing) {
       this.store.updateAgent(existing.id, { endpoint, gen: launch.gen, hookLog: launch.hookLog, state: 'starting' });
     } else {
       this.store.createAgent({ id: 'commander', role: 'commander', harness: harnessId, model, effort, endpoint, gen: launch.gen, hookLog: launch.hookLog });
     }
-    this.store.addEvent({ missionId: null, agentId: 'commander', kind: 'commander-started', payload: { resumed: resume } });
+    this.store.addEvent({ missionId: null, agentId: 'commander', kind: 'commander-started', payload: { resumed: resume, ...(fellBack ? { fellBackFrom: fellBack.code } : {}) } });
     await this.ensureWatcherBackground();
-    return { agentId: 'commander', endpoint, already: false, resumed: resume };
+    return { agentId: 'commander', endpoint, already: false, resumed: resume, ...(fellBack ? { fellBackFrom: fellBack.code, reason: fellBack.message } : {}) };
+  }
+
+  /**
+   * Wait for a new window to prove it is running. A CLI that refuses to start dies within a moment, and
+   * the window stays behind with its output. Returns the end of that output, or undefined once the window
+   * has stayed alive for the startup window or the harness has reported its first hook event.
+   */
+  private async confirmStarted(endpoint: string, launch: { hookLog: string | null; gen: string }): Promise<{ tail: string } | undefined> {
+    const end = Date.now() + (this.d.startupConfirmMs ?? 5000);
+    for (;;) {
+      // A backend that cannot answer says nothing about the window, so keep waiting.
+      const status = await this.d.tmux.status(endpoint).catch(() => 'alive' as const);
+      if (status !== 'alive') {
+        const screen = await this.d.tmux.capture(endpoint, 60, true).catch(() => '');
+        return { tail: screenTail(screen) };
+      }
+      if (launch.hookLog && (await lastHookEvent(launch.hookLog, launch.gen))) return undefined;
+      if (Date.now() >= end) return undefined;
+      await sleep(50);
+    }
   }
 
   async commanderStop() {

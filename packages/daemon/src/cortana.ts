@@ -139,7 +139,7 @@ export class Cortana {
       this.store.createAgent({ id: aid, role: 'cortana', harness: inner.harness, model: inner.model, effort: inner.effort, endpoint: inner.endpoint, gen: inner.gen, hookLog: inner.hookLog });
     }
     this.store.addEvent({ missionId: null, agentId: aid, kind: 'cortana-started', payload: { cortana: id } });
-    return { cortana: id, agentId: aid, endpoint: inner.endpoint, already: r.already };
+    return { cortana: id, agentId: aid, endpoint: inner.endpoint, already: r.already, ...('fellBackFrom' in r ? { fellBackFrom: r.fellBackFrom, reason: r.reason } : {}) };
   }
 
   private agent(id: string) {

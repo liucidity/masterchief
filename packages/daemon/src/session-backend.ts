@@ -23,8 +23,8 @@ export interface SessionBackend {
   sendText(endpoint: string, text: string): Promise<void>;
   /** Press named keys, such as Enter, Escape or C-c. */
   sendKeys(endpoint: string, ...keys: string[]): Promise<void>;
-  /** The last `lines` lines of the visible screen and scrollback. */
-  capture(endpoint: string, lines?: number): Promise<string>;
+  /** The last `lines` lines of the visible screen and scrollback. `join` rejoins lines the terminal wrapped. */
+  capture(endpoint: string, lines?: number, join?: boolean): Promise<string>;
   /** Dead means the window exists but its process has exited; missing means no window. Throws when the backend cannot tell. */
   status(endpoint: string): Promise<EndpointStatus>;
   /** Close the window and wait for its program to exit. Safe to call on a missing endpoint. */

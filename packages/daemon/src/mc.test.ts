@@ -68,7 +68,7 @@ test('addProject accepts a repo root and rejects other paths and duplicates', as
   const p = await mc.addProject({ path: repo, mode: 'no-mistakes' });
   expect(p).toMatchObject({ path: repo, defaultBranch: 'main', deliveryMode: 'no-mistakes' });
   await expect(mc.addProject({ path: repo })).rejects.toThrow(/already registered/);
-  await expect(mc.addProject({ path: home })).rejects.toThrow(/not a git repository/);
+  await expect(mc.addProject({ path: home })).rejects.toThrow(/not (a|the root of a) git repository/);
   await expect(mc.addProject({ path: join(repo, 'sub') })).rejects.toThrow(McError);
   expect(mc.findProject(repo).id).toBe(p.id);
   expect(mc.findProject(p.id.slice(0, 6)).id).toBe(p.id);

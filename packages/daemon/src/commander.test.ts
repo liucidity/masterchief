@@ -7,7 +7,7 @@ import { openDb, Store } from '@masterchief/core';
 import { afterEach, beforeEach, expect, test } from 'vitest';
 import { COMMANDS } from './cli.js';
 import { commanderInstructions } from './commander-instructions.js';
-import { fakeHarness } from './fake-harness.js';
+import { BACKGROUND_REFUSAL, fakeHarness, refusingHarness } from './fake-harness.js';
 import type { Harness, HarnessPrepareOptions } from './harness.js';
 import { Mc } from './mc.js';
 import { TmuxBackend } from './tmux.js';
@@ -94,6 +94,71 @@ test('commander start is idempotent while alive, resumes after its window dies, 
 
   await tmux.destroy(second.endpoint!);
   expect(await mc.commanderStart({ harness: 'fake', fresh: true })).toMatchObject({ resumed: false });
+});
+
+// A second service over the same home, store and tmux, whose harness is the given one.
+const mcWith = (harness: Harness, extra: Partial<ConstructorParameters<typeof Mc>[0]> = {}) =>
+  new Mc({ store, tmux, worktrees: freshWorktrees, home, cliPath: stub, extraEnv: { MC_TMUX_SOCKET: 'x' }, harnessFor: () => harness, ...extra });
+const windows = async () => (await tmux.list()).filter((w) => w.status === 'alive');
+
+test('a refused --continue falls back to a fresh start and says so', async () => {
+  const first = await mc.commanderStart({ harness: 'fake' });
+  await tmux.destroy(first.endpoint);
+
+  const seenResume: boolean[] = [];
+  const base = refusingHarness(BACKGROUND_REFUSAL, 'resume');
+  const refuses: Harness = { ...base, prepare: (opts) => (seenResume.push(!!opts.resume), base.prepare(opts)) };
+  const r = await mcWith(refuses).commanderStart({ harness: 'fake' });
+
+  expect(r).toMatchObject({ already: false, resumed: false, fellBackFrom: 'background-session-conflict' });
+  expect(r).toHaveProperty('reason', expect.stringMatching(/^Your most recent conversation is running in the background \(session 1f2e3d4c\).*pick another session\.$/));
+  expect(seenResume).toEqual([true, false]);
+  expect(await tmux.status(first.endpoint)).toBe('missing');
+  expect(await tmux.status(r.endpoint)).toBe('alive');
+  expect(await windows()).toHaveLength(1);
+  expect(store.listAgents().filter((a) => a.role === 'commander')).toEqual([expect.objectContaining({ endpoint: r.endpoint })]);
+  const started = store.listEvents().filter((e) => e.kind === 'commander-started');
+  expect(started.at(-1)!.payload).toMatchObject({ resumed: false, fellBackFrom: 'background-session-conflict' });
+  expect(store.listEvents().some((e) => e.kind === 'commander-start-failed')).toBe(false);
+  await waitFor(async () => (await tmux.capture(r.endpoint, 50)).includes('got: Session start'));
+});
+
+test('an early exit for any other reason is an error carrying the screen, and leaves nothing behind', async () => {
+  const dies = refusingHarness('boom: no such model');
+  await expect(mcWith(dies).commanderStart({ harness: 'fake' })).rejects.toThrow(/exited right after launch:\nboom: no such model/);
+  expect(store.listAgents()).toEqual([]);
+  expect(await tmux.list()).toEqual([]);
+  expect(store.listEvents().find((e) => e.kind === 'commander-start-failed')!.payload).toMatchObject({ resumed: false, tail: 'boom: no such model' });
+
+  // A resumed launch that dies for another reason is not retried, and keeps the one commander row.
+  const first = await mc.commanderStart({ harness: 'fake' });
+  await tmux.destroy(first.endpoint);
+  const seenResume: boolean[] = [];
+  const base = refusingHarness('boom: no such model');
+  const spy: Harness = { ...base, prepare: (opts) => (seenResume.push(!!opts.resume), base.prepare(opts)) };
+  await expect(mcWith(spy).commanderStart({ harness: 'fake' })).rejects.toThrow(/boom: no such model/);
+  expect(seenResume).toEqual([true]);
+  expect(await windows()).toEqual([]);
+  expect(store.listAgents().filter((a) => a.role === 'commander')).toHaveLength(1);
+});
+
+test('a refusal on the fresh retry is an error too, not another retry', async () => {
+  const first = await mc.commanderStart({ harness: 'fake' });
+  await tmux.destroy(first.endpoint);
+  await expect(mcWith(refusingHarness(BACKGROUND_REFUSAL)).commanderStart({ harness: 'fake' })).rejects.toThrow(/running in the background/);
+  expect(await tmux.list()).toEqual([]);
+});
+
+test('a healthy start does not wait out the startup window, which tests can shorten', async () => {
+  const t = Date.now();
+  await mcWith(fakeHarness, { startupConfirmMs: 60_000 }).commanderStart({ harness: 'fake' });
+  expect(Date.now() - t).toBeLessThan(4000);
+  await tmux.killServer();
+  // A harness with no hook events is confirmed by staying alive for the window.
+  const silent: Harness = { ...fakeHarness, prepare: async (opts) => ({ ...(await fakeHarness.prepare(opts)), hookLog: null, command: ['sh', '-c', 'cat'] }) };
+  const t2 = Date.now();
+  await mcWith(silent, { startupConfirmMs: 300 }).commanderStart({ harness: 'fake', fresh: true });
+  expect(Date.now() - t2).toBeGreaterThanOrEqual(300);
 });
 
 test('commander stop retires it, and attach needs a running commander', async () => {
