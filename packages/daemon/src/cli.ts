@@ -317,7 +317,8 @@ export async function runCli(argv: string[], mc: Mc, io: CliIO): Promise<number>
         return 1;
     }
   } catch (err) {
-    if (err instanceof McError || (err as { code?: string }).code?.startsWith('ERR_PARSE_ARGS')) {
+    const code = (err as { code?: unknown }).code;
+    if (err instanceof McError || (typeof code === 'string' && code.startsWith('ERR_PARSE_ARGS'))) {
       io.err(`error: ${(err as Error).message}`);
     } else {
       io.err(`error: ${(err as Error).stack ?? err}`);
